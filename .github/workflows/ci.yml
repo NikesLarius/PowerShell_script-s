@@ -1,0 +1,82 @@
+# Сборка Script Hub при каждом push в main и в каждом pull request.
+# При push тега вида v1.7.0 готовый архив с .exe публикуется в Releases.
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Сборка (Windows, .NET 8)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "8.0.x"
+      - run: dotnet build ScriptHub.sln -c Release
+      - name: Публикация единым .exe
+        run: >
+          dotnet publish ScriptHub/ScriptHub.csproj -c Release -r win-x64 --self-contained true
+          -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o publish
+      - name: Сбор архива
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force publish/Data | Out-Null
+          Copy-Item Data/categories.json, Data/appsettings.json publish/Data/
+          Copy-Item -Recurse Scripts publish/Scripts
+          Remove-Item publish/*.pdb -ErrorAction SilentlyContinue
+          Compress-Archive -Path publish/* -DestinationPath ScriptHub-win-x64.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ScriptHub-win-x64
+          path: ScriptHub-win-x64.zip
+
+  scripts:
+    name: Проверка скриптов (PSScriptAnalyzer)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Ошибки в .ps1
+        shell: pwsh
+        run: |
+          if (-not (Get-Module -ListAvailable PSScriptAnalyzer)) { Install-Module PSScriptAnalyzer -Force -Scope CurrentUser }
+          $issues = Invoke-ScriptAnalyzer -Path Scripts -Recurse -Severity Error
+          $issues | Format-Table -AutoSize
+          if ($issues) { exit 1 }
+
+  release:
+    name: Публикация релиза
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, scripts]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ScriptHub-win-x64
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" ScriptHub-win-x64.zip --repo "$GITHUB_REPOSITORY" --generate-notes
+
+  secrets:
+    name: Поиск токенов и паролей
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: gitleaks
+        run: |
+          curl -sSL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz | tar -xz -C "$RUNNER_TEMP" gitleaks
+          "$RUNNER_TEMP/gitleaks" dir . --redact --no-banner -v
